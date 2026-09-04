@@ -16,6 +16,10 @@ from docling_core.types.doc import (
 )
 from docling_core.types.doc.document import ListItem, SectionHeaderItem
 
+from docling.backend.docling_parse_backend import (
+    DoclingParseDocumentBackend,
+    ThreadedDoclingParseDocumentBackend,
+)
 from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
 from docling.datamodel.base_models import InputFormat
 from docling.datamodel.document import InputDocument
@@ -270,7 +274,7 @@ def test_pypdfium_backend_outline_from_sample_pdf():
 def test_docling_parse_native_outline_from_sample_pdf():
     # docling-parse backends use the native get_table_of_contents() (no pypdfium2). It carries
     # titles + hierarchy only, so page_no/y_top are None. Loaded via the parser directly because
-    # the same tree drives DoclingParseDocumentBackend.get_document_outline().
+    # the same tree is the fallback for the docling-parse backends.
     from docling_parse.pdf_parser import DoclingPdfParser
 
     dp_doc = DoclingPdfParser(loglevel="fatal").load(str(SAMPLE_PDF))
@@ -304,3 +308,169 @@ def test_outline_empty_for_pdf_without_bookmarks(tmp_path):
         assert extract_outline_from_docling_parse(dp_doc) == []
     finally:
         dp_doc.unload()
+
+
+# --------------------------------------------------- page-scoped candidate search
+
+
+def _count_match_scores(monkeypatch) -> list[int]:
+    """Count `_match_score` calls made by one `assign_heading_levels` run."""
+    from docling.models.stages.heading_hierarchy import heading_hierarchy_model as hh
+
+    calls = [0]
+    real = hh._match_score
+
+    def counting(cand_text, bm_title):
+        calls[0] += 1
+        return real(cand_text, bm_title)
+
+    monkeypatch.setattr(hh, "_match_score", counting)
+    return calls
+
+
+def _doc_with_headings_per_page(pages: int, per_page: int) -> DoclingDocument:
+    doc = DoclingDocument(name="t")
+    for page_no in range(1, pages + 1):
+        doc.add_page(page_no=page_no, size=Size(width=600, height=800))
+        for i in range(per_page):
+            text = f"Section {page_no}.{i}"
+            doc.add_heading(text=text, prov=_prov(page_no, text, 40 + i * 30))
+    return doc
+
+
+def test_bookmark_with_a_page_only_compares_that_pages_headings(monkeypatch):
+    # Preserved behaviour: a bookmark that knows its target page is compared against
+    # that page's headings and no others. The by-page index below only changes how the
+    # other candidates are skipped, never whether they are compared.
+    doc = _doc_with_headings_per_page(pages=10, per_page=4)
+    calls = _count_match_scores(monkeypatch)
+
+    outline = [_PdfOutlineItem(title="Section 7.2", level=0, page_no=7)]
+    _model().assign_heading_levels(doc, outline=outline)
+
+    assert calls[0] == 4  # page 7 only, not all 40 headings
+    matched = {h.text: h.level for h in doc.texts if isinstance(h, SectionHeaderItem)}
+    assert matched["Section 7.2"] == 1
+
+
+def test_pageless_bookmark_still_compares_every_heading(monkeypatch):
+    # An outline without target pages (docling-parse's native ToC) has nothing to narrow
+    # the search with, so every heading is still a candidate -- and every one of those
+    # comparisons is a fuzzy string match. This is the case the backend change avoids.
+    doc = _doc_with_headings_per_page(pages=10, per_page=4)
+    calls = _count_match_scores(monkeypatch)
+
+    outline = [_PdfOutlineItem(title="Section 7.2", level=0, page_no=None)]
+    _model().assign_heading_levels(doc, outline=outline)
+
+    assert calls[0] == 40
+    matched = {h.text: h.level for h in doc.texts if isinstance(h, SectionHeaderItem)}
+    assert matched["Section 7.2"] == 1
+
+
+def test_heading_without_provenance_stays_visible_to_every_bookmark(monkeypatch):
+    # A heading whose page cannot be derived is reachable by every bookmark: the page
+    # filter only rejected candidates whose page was known and different. The by-page
+    # index has to keep that property, which is why it carries a page-less bucket.
+    doc = DoclingDocument(name="t")
+    doc.add_page(page_no=1, size=Size(width=600, height=800))
+    doc.add_page(page_no=2, size=Size(width=600, height=800))
+    doc.add_heading(text="On page one", prov=_prov(1, "On page one", 40))
+    doc.add_heading(text="Floating heading")  # no prov -> no derivable page
+    calls = _count_match_scores(monkeypatch)
+
+    outline = [_PdfOutlineItem(title="Floating heading", level=0, page_no=2)]
+    _model().assign_heading_levels(doc, outline=outline)
+
+    # Page 2 holds no heading, so only the page-less candidate is compared.
+    assert calls[0] == 1
+    assert {h.text: h.level for h in doc.texts} == {
+        "On page one": 1,
+        "Floating heading": 1,
+    }
+
+
+def test_claimed_heading_is_not_matched_twice(monkeypatch):
+    # Each heading backs at most one bookmark. The index rebuilds the search set per
+    # bookmark, so it must still honour the claimed set carried across iterations.
+    doc = DoclingDocument(name="t")
+    doc.add_page(page_no=1, size=Size(width=600, height=800))
+    doc.add_heading(text="Overview", prov=_prov(1, "Overview", 40))
+
+    outline = [
+        _PdfOutlineItem(title="Overview", level=0, page_no=1),
+        _PdfOutlineItem(title="Overview", level=1, page_no=1),
+    ]
+    _model().assign_heading_levels(doc, outline=outline)
+
+    headings = [h for h in doc.texts if isinstance(h, SectionHeaderItem)]
+    assert len(headings) == 1
+    assert headings[0].level == 1  # the first bookmark's depth, not the second
+
+
+def test_same_title_on_two_pages_matches_the_bookmarks_own_page():
+    # Repeated section titles are common in technical manuals; the target page is what
+    # tells them apart.
+    doc = DoclingDocument(name="t")
+    for page_no in (1, 2):
+        doc.add_page(page_no=page_no, size=Size(width=600, height=800))
+        doc.add_heading(text="Notes", prov=_prov(page_no, "Notes", 40))
+    doc.add_heading(text="1. Chapter", prov=_prov(2, "1. Chapter", 200))
+
+    outline = [_PdfOutlineItem(title="Notes", level=3, page_no=2)]
+    _model().assign_heading_levels(doc, outline=outline)
+
+    levels = [(h.text, h.prov[0].page_no, h.level) for h in doc.texts]
+    # Only the page-2 "Notes" is claimed by the bookmark and gets its (compressed) level.
+    assert ("Notes", 2, 1) in levels
+
+
+# ------------------------------------------------------------------ backend outlines
+
+
+def _outline_from_backend(backend_cls) -> list[_PdfOutlineItem]:
+    in_doc = InputDocument(
+        path_or_stream=SAMPLE_PDF, format=InputFormat.PDF, backend=backend_cls
+    )
+    backend = in_doc._backend
+    try:
+        return backend.get_document_outline()
+    finally:
+        backend.unload()
+
+
+@pytest.mark.parametrize(
+    "backend_cls",
+    [DoclingParseDocumentBackend, ThreadedDoclingParseDocumentBackend],
+    ids=["docling_parse", "threaded_docling_parse"],
+)
+def test_docling_parse_backends_resolve_bookmark_target_pages(backend_cls):
+    # docling-parse's native table of contents has no destinations, so both backends
+    # read the outline through pypdfium2. Without a target page the heading matcher
+    # compares every bookmark against every heading in the document.
+    outline = _outline_from_backend(backend_cls)
+
+    assert [(o.title, o.level) for o in outline] == EXPECTED_OUTLINE
+    assert all(o.page_no is not None for o in outline)
+    assert all(o.y_top is not None for o in outline)
+
+
+@pytest.mark.parametrize(
+    "backend_cls",
+    [DoclingParseDocumentBackend, ThreadedDoclingParseDocumentBackend],
+    ids=["docling_parse", "threaded_docling_parse"],
+)
+def test_docling_parse_backends_fall_back_to_the_native_outline(
+    monkeypatch, backend_cls
+):
+    # pypdfium2 is preferred, not required: if it yields nothing the native table of
+    # contents must still be used, page-less as it is.
+    monkeypatch.setattr(
+        "docling.backend.docling_parse_backend.extract_outline_from_pdfium",
+        lambda _pdoc: [],
+    )
+
+    outline = _outline_from_backend(backend_cls)
+
+    assert [(o.title, o.level) for o in outline] == EXPECTED_OUTLINE
+    assert all(o.page_no is None and o.y_top is None for o in outline)

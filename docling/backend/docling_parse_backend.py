@@ -45,6 +45,7 @@ from docling.utils.locks import pypdfium2_lock
 from docling.utils.pdf_outline import (
     _PdfOutlineItem,
     extract_outline_from_docling_parse,
+    extract_outline_from_pdfium,
 )
 
 if TYPE_CHECKING:
@@ -371,7 +372,20 @@ class DoclingParseDocumentBackend(ManagedPdfiumDocumentBackend):
         return self.page_count() > 0
 
     def get_document_outline(self) -> list[_PdfOutlineItem]:
-        """Extract the outline via docling-parse's native table-of-contents (no pypdfium2)."""
+        """Extract the outline, preferring pypdfium2 because it resolves target pages.
+
+        docling-parse's native table of contents carries titles and nesting only, so every
+        entry comes back with ``page_no=None``. The heading matcher then cannot narrow its
+        search and compares each bookmark against every heading candidate in the document,
+        which is fuzzy string matching and dominates conversion time on a long manual. This
+        backend already holds a pypdfium2 handle, and that extractor resolves both the target
+        page and its vertical position, so fall back to the native outline only when pdfium
+        returns nothing.
+        """
+        if self._pdoc is not None:
+            items = extract_outline_from_pdfium(self._pdoc)
+            if items:
+                return items
         if self.dp_doc is None:
             return []
         return extract_outline_from_docling_parse(self.dp_doc)
@@ -627,14 +641,23 @@ class ThreadedDoclingParseDocumentBackend(PdfDocumentBackend):
         return self.parser.page_count(self.doc_key)
 
     def get_document_outline(self) -> list[_PdfOutlineItem]:
-        """Extract the outline via docling-parse (this backend holds no pypdfium2 handle).
+        """Extract the outline, preferring pypdfium2 because it resolves target pages.
 
-        The threaded parser exposes no table-of-contents accessor, so a lightweight lazy
-        docling-parse document is loaded purely to read the (cheap, structure-only) outline.
+        The threaded parser exposes no table-of-contents accessor, so the outline is read
+        from a document opened purely for it. docling-parse's native table of contents
+        carries titles and nesting only, leaving every entry's ``page_no`` unset, which
+        costs the heading matcher its per-page pruning; pypdfium2 resolves both the target
+        page and its vertical position. Open a transient pypdfium2 document first -- it is
+        structure-only and cheap -- and keep the lazy docling-parse document as the
+        fallback for anything pypdfium2 cannot read.
         """
         password = (
             self.options.password.get_secret_value() if self.options.password else None
         )
+        items = self._outline_via_pdfium(password)
+        if items:
+            return items
+
         if isinstance(self.path_or_stream, BytesIO):
             self.path_or_stream.seek(0)
         dp_doc = DoclingPdfParser(loglevel="fatal").load(
@@ -646,6 +669,22 @@ class ThreadedDoclingParseDocumentBackend(PdfDocumentBackend):
             return extract_outline_from_docling_parse(dp_doc)
         finally:
             dp_doc.unload()
+
+    def _outline_via_pdfium(self, password: str | None) -> list[_PdfOutlineItem]:
+        """Read the outline from a transient pypdfium2 document, or [] if it cannot be."""
+        if isinstance(self.path_or_stream, BytesIO):
+            self.path_or_stream.seek(0)
+        with pypdfium2_lock:
+            try:
+                pdoc = pdfium.PdfDocument(self.path_or_stream, password=password)
+            except Exception:
+                _log.debug("Could not open the document with pypdfium2 for its outline")
+                return []
+        try:
+            return extract_outline_from_pdfium(pdoc)
+        finally:
+            with pypdfium2_lock:
+                pdoc.close()
 
     def load_page(self, page_no: int) -> PdfPageBackend:
         raise NotImplementedError(

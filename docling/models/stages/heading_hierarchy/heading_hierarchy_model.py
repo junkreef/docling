@@ -415,6 +415,21 @@ def _infer_from_bookmarks(
         return {}
 
     info = [(item, *_item_page_and_top(item, document)) for item in candidates]
+
+    # Index the candidates by page, so a bookmark that knows its target page is compared
+    # against that page's headings instead of every heading in the document. Each comparison
+    # is a fuzzy string match, so the full scan costs O(bookmarks x candidates) and both grow
+    # with the page count. Candidates whose page cannot be derived stay in the search set for
+    # every bookmark, and the set is kept in index order, so matching is unchanged.
+    by_page: dict[int, list[int]] = {}
+    pageless: list[int] = []
+    for idx, (_, cand_page, _top) in enumerate(info):
+        if cand_page is None:
+            pageless.append(idx)
+        else:
+            by_page.setdefault(cand_page, []).append(idx)
+    every_idx = list(range(len(info)))
+
     claimed: set[int] = set()
     matches: list[tuple[SectionHeaderItem | ListItem, int]] = []
 
@@ -429,11 +444,15 @@ def _infer_from_bookmarks(
         best_idx: int | None = None
         best_score = 0.0
         best_dist = float("inf")
-        for idx, (item, page_no, top) in enumerate(info):
+        search = (
+            every_idx
+            if bm.page_no is None
+            else sorted((*by_page.get(bm.page_no, ()), *pageless))
+        )
+        for idx in search:
             if idx in claimed:
                 continue
-            if bm.page_no is not None and page_no is not None and page_no != bm.page_no:
-                continue
+            item, page_no, top = info[idx]
             score = _match_score(item.text, title)
             if score < threshold:
                 continue

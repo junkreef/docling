@@ -4,13 +4,15 @@
 """Extract a PDF's outline (bookmarks / table-of-contents).
 
 The outline, when present, is the most authoritative heading-hierarchy signal in a PDF. Two
-extractors are provided so each backend uses its own native capability:
+extractors are provided:
 
-* :func:`extract_outline_from_pdfium` -- for the pypdfium2 backend. Returns the richest data:
-  title, depth, target page and vertical position.
-* :func:`extract_outline_from_docling_parse` -- for the docling-parse backends, using their native
-  ``get_table_of_contents()`` (no pypdfium2 dependency). The native outline carries titles and
-  hierarchy only, so page number and position are left unset.
+* :func:`extract_outline_from_pdfium` -- the preferred one, used by every PDF backend. Returns
+  the richest data: title, depth, target page and vertical position. The target page is what
+  lets the heading matcher compare a bookmark against one page's headings instead of the whole
+  document.
+* :func:`extract_outline_from_docling_parse` -- the fallback, reading docling-parse's native
+  ``get_table_of_contents()`` (no pypdfium2 dependency). It carries titles and hierarchy only,
+  so page number and position are left unset.
 
 ``pypdfium2`` is imported lazily, inside the functions that use it, never at module level:
 ``datamodel.document`` imports this module for the ``_PdfOutlineItem`` model, which places it on
@@ -50,7 +52,7 @@ class _PdfOutlineItem(BaseModel):
     title: str
     # 0-based depth as reported by the PDF outline; compressed to contiguous levels downstream.
     level: int
-    # 1-based target page; None when the entry has no resolvable page (e.g. docling-parse ToC).
+    # 1-based target page; None when the entry has no resolvable page.
     page_no: int | None = None
     # Top-left-origin vertical position of the target, when derivable from the destination view.
     y_top: float | None = None

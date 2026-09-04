@@ -78,11 +78,13 @@ Two things are worth knowing about this pass:
 
 !!! note "Which backends supply bookmarks"
 
-    The pypdfium2 backend returns the richest outline: title, depth, target page and vertical
-    position. The docling-parse backends read their own native table of contents, which carries
-    titles and hierarchy but no page numbers — matching then falls back to titles alone, with a
-    stricter similarity threshold to compensate. Backends with no embedded outline, image inputs
-    among them, report nothing and the stage moves on to numbering.
+    Every PDF backend reads the outline through pypdfium2, which returns title, depth, target
+    page and vertical position. The target page is what lets a bookmark be compared against its
+    own page's headings rather than every heading in the document. The docling-parse backends
+    fall back to their own native table of contents when pypdfium2 cannot read the document;
+    that one carries titles and hierarchy but no page numbers, so matching falls back to titles
+    alone, with a stricter similarity threshold to compensate. Backends with no embedded
+    outline, image inputs among them, report nothing and the stage moves on to numbering.
 
 ### Numbering
 
